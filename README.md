@@ -2,7 +2,7 @@
 
 Run untrusted programs inside a tightly restricted Linux sandbox and get a precise, machine-readable report of what happened.
 
-> **Status: design phase.** All seven domains are specified (see [docs](#documentation)). Commands and endpoints in this README describe the planned interface and will be marked as implemented in the roadmap table as work lands.
+> **Status: design phase.** All seven domains are specified (see [Documentation](#documentation)). Commands and endpoints in this README describe the planned interface. The roadmap table at the end shows what is implemented.
 
 ## Why
 
@@ -61,15 +61,58 @@ The core never trusts the program, and the library never trusts the core's outpu
 
 | Item | Requirement |
 |---|---|
-| OS | Linux 5.14 or newer (`x86_64`; `aarch64` later) |
+| Supported OS | Ubuntu 24.04 (developed and tested here). Other Linux distributions may work but are untested |
+| Kernel | Developed against Ubuntu 24.04's kernel. The features used need Linux 5.14 or newer; older kernels are not verified |
+| Architecture | `x86_64` (`aarch64` later) |
 | cgroups | cgroup v2 with a delegated, process-free subtree that has `memory`, `pids`, and `cpu` enabled |
-| Namespaces | Unprivileged user namespaces available |
+| Namespaces | Unprivileged user namespaces, allowed to the core through an AppArmor profile (see below) |
 | Libraries | libseccomp 2.5 or newer |
 | Build | CMake, GCC 12+ or Clang 15+ (C++20), stable Rust toolchain |
 
-Run `sandrunner probe` to check a machine. It reports every missing prerequisite, not just the first one.
+Run `sandrunner probe` to check a machine. It reports every missing prerequisite, not just the first one, and runs a real trial sandbox.
 
-Ubuntu 24.04 can restrict unprivileged user namespaces through AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). The `probe` command runs a real trial sandbox and says what to change.
+### Ubuntu 24.04 and user namespaces
+
+Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1` by default. A program without an AppArmor profile that allows user namespaces runs in a restricted one, and the core cannot build its sandbox. Two ways to deal with it:
+
+| Option | Effect |
+|---|---|
+| A profile for the core binary (recommended) | Only that binary may use user namespaces |
+| `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` | Lifts the restriction for every program until reboot; acceptable for a quick experiment only |
+
+A profile of this shape works for the installed binary (check Ubuntu's documentation for the exact syntax on your AppArmor version):
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sandrunner-core /usr/local/libexec/sandrunner/sandrunner-core flags=(unconfined) {
+  userns,
+}
+```
+
+Save it as `/etc/apparmor.d/sandrunner-core` and load it with `sudo apparmor_parser -r /etc/apparmor.d/sandrunner-core`. The profile matches the binary's path, so always run the installed copy.
+
+### Compatibility
+
+Development, CI, and support target Ubuntu 24.04. Container images for Debian 12, Fedora, and Ubuntu 22.04 check that the userland (libc, shell, Python, toolchains) works. These images share the host kernel, so they say nothing about other kernels, other security modules, or other init systems. The GitHub Actions `ubuntu-24.04` runner provides a second real machine with its own kernel build.
+
+## Development setup (Ubuntu 24.04)
+
+Run tests as a normal user, never as root.
+
+1. Install the tools. Package names may differ slightly, so check with `apt search`:
+   a C++ compiler and CMake, `clang-format`, `clang-tidy`, `libseccomp-dev`, `pkg-config`, `strace`, `busybox-static`, `bubblewrap` (for comparison testing), Docker, and a Rust toolchain through `rustup`.
+2. Check the basics: `uname -r` and `stat -fc %T /sys/fs/cgroup` (it should print `cgroup2fs`).
+3. Install the AppArmor profile from the previous section. `scripts/dev-install-core.sh` copies the built core to the fixed path the profile covers.
+4. Work inside a delegated user scope with outer limits, so a runaway test cannot take down your session:
+
+   ```bash
+   systemd-run --user --scope -p Delegate=yes -p MemoryMax=4G -p MemorySwapMax=0 -p TasksMax=2000 bash
+   ```
+
+   Inside it, check that `memory`, `pids`, and `cpu` appear in `cgroup.controllers`. The core's `cgroup_base` must hold no processes, so `scripts/dev-cgroup.sh` moves the test runner into a child group and leaves the parent for job cgroups.
+5. Until the resource limits are proven (roadmap milestone 6), keep test programs harmless; add hostile cases afterwards.
 
 ## Build
 
@@ -201,6 +244,7 @@ Every setup step fails closed, and a missing cgroup is an error unless degraded 
 - Wrong answers: `sandrunner` tells you how a program ended, not whether its output is correct.
 - Resources a profile deliberately allows, such as a large tmpfs or network access.
 - Disk use in artifact directories beyond per-file limits; place the workspace on a size-limited filesystem.
+- Platforms other than Ubuntu 24.04, and kernels older than the one it ships with.
 
 See `docs/THREAT_MODEL.md` and `docs/LIMITATIONS.md`.
 
@@ -218,6 +262,8 @@ Analysis is static and advisory: it never re-runs a program, never changes a ver
 An optional AI helper (a separate Python service using Anthropic's SDKs) can write assessments on top of the findings. It is off by default, sees only redacted, bounded extracts, has no shell or file access, and cannot override any non-AI finding.
 
 ## Running in Docker
+
+Docker serves two purposes here: deploying the service, and checking that the userland works on other distributions. A container shares the host's kernel, so it cannot test kernel or security-module differences.
 
 Nested namespaces need extra container settings. Each loosens the outer container, so grant only what you need:
 
@@ -243,14 +289,15 @@ Run as a non-root user, with a read-only container filesystem and a tmpfs for jo
 | Negative control | The escape suite is run against an unsandboxed stub to prove it can fail |
 | Fuzzing | Policy, argument, TOML, and file parsers do not crash |
 | Soak runs | Thousands of jobs leave no leaked processes, cgroups, mounts, or directories |
+| Docker matrix | Userland compatibility on other distributions (shares the host kernel) |
 
 The failure-injection hook (`SANDRUNNER_FAIL_AT`) exists only in test builds.
 
 ## Continuous integration
 
-GitHub Actions jobs: build and lint (`clippy`, `rustfmt`, `clang-format`), unit tests, an environment probe, integration tests, the escape suite as its own job, a Docker smoke test, sanitizers, a short fuzz run, and scheduled dependency audits.
+GitHub Actions jobs on `ubuntu-24.04`: build and lint (`clippy`, `rustfmt`, `clang-format`), unit tests, an environment probe, integration tests, the escape suite as its own job, a Docker smoke test and userland matrix, sanitizers, a short fuzz run, and scheduled dependency audits.
 
-The probe job detects Ubuntu 24.04's AppArmor restriction and adjusts (or marks the integration jobs as skipped with a visible warning, never green).
+The probe job loads the AppArmor profile for the core, or marks the integration jobs as skipped with a visible warning, never green.
 
 ## Repository layout
 
@@ -270,40 +317,56 @@ sandrunner/
 ├── analyst/                   # optional AI helper (Python)
 ├── profiles/                  # python.toml, shell.toml, cpp-*.toml
 ├── rootfs/                    # scripts building minimal runtime roots
-├── tests/                     # escape/, e2e/, fuzz/
-├── docker/                    # Dockerfile, seccomp profile, examples
-├── scripts/                   # probe, demos
+├── packaging/                 # AppArmor profile, systemd unit, config templates
+├── tests/                     # escape/, e2e/, fuzz/, fixtures/
+├── docker/                    # Dockerfile, seccomp profile, per-distribution test images
+├── scripts/                   # probe, dev-install-core.sh, dev-cgroup.sh, demos
 ├── docs/
 └── .github/workflows/
 ```
 
 ## Documentation
 
-Planned documents in `docs/`:
-
 | Document | Content |
 |---|---|
-| `DESIGN.md` | Decisions, job life cycle, why each syscall is in the base allowlist |
-| `CONTRACT.md` | JSON schemas for the policy, core result, audit records, findings, and API bodies |
-| `THREAT_MODEL.md` | Assets, attackers, trust boundaries, mitigations mapped to tests |
-| `LIMITATIONS.md` | What is not protected, and known gaps |
-| `DOCKER.md` | Container flags and the trade-off of each |
-| `OPERATIONS.md` | Prerequisites, cgroup delegation, sysctls, reading the audit log, incident response |
-| `GLOSSARY.md` | Terms used across the project |
-| `domains/*.md` | Requirements for each of the seven domains |
+| `docs/ROADMAP.md` | Step-by-step plan linked to the documents below |
+| `docs/DECISIONS.md` | The decision log |
+| `docs/TRACEABILITY.md` | Requirement to test to milestone |
+| `docs/DESIGN.md` | Decisions, job life cycle, why each syscall is in the base allowlist |
+| `docs/CONTRACT.md` | JSON schemas for the policy, core result, audit records, findings, and API bodies |
+| `docs/THREAT_MODEL.md` | Assets, attackers, trust boundaries, mitigations mapped to tests |
+| `docs/LIMITATIONS.md` | What is not protected, and known gaps |
+| `docs/DOCKER.md` | Container flags and the trade-off of each |
+| `docs/OPERATIONS.md` | Prerequisites, cgroup delegation, AppArmor, reading the audit log, incident response |
+| `docs/GLOSSARY.md` | Terms used across the project |
+| `docs/domains/*.md` | Requirements for each of the seven domains |
 
 ## Roadmap
 
-| Step | Content |
-|---|---|
-| 1 | Environment probe, core skeleton and contract |
-| 2 | Namespaces, root filesystem, privilege reduction |
-| 3 | Seccomp, cgroups, supervision and verdicts |
-| 4 | Core hardening and the escape suite |
-| 5 | Library and CLI |
-| 6 | `jobs-store`, `audit`, and the API |
-| 7 | Docker, CI, documentation |
-| 8 | `analyze`: infrastructure and history checks, then static binary analysis, then supplied core dumps, then optional AI assessments |
+The detailed plan is in `docs/ROADMAP.md`.
+
+| Milestone | Content | Status |
+|---|---|---|
+| 0 | Development machine, repository, documentation baseline, AppArmor profile, cgroup scope | planned |
+| 1 | Contract and core skeleton | planned |
+| 2 | Namespaces and identity | planned |
+| 3 | Filesystem isolation | planned |
+| 4 | Privilege reduction | planned |
+| 5 | Seccomp | planned |
+| 6 | cgroups | planned |
+| 7 | Supervision, output, verdicts | planned |
+| 8 | Probe, hardening, core freeze | planned |
+| 9 | Escape suite | planned |
+| 10 | Profiles and the library | planned |
+| 11 | Audit | planned |
+| 12 | CLI (release 0.1) | planned |
+| 13 | jobs-store | planned |
+| 14 | API | planned |
+| 15 | Service hardening (SQLite, restart recovery, `job` commands) | planned |
+| 16 | Docker, CI, packaging (release 0.5) | planned |
+| 17 | Audit integrity chain and read side | planned |
+| 18 | Documentation and release 1.0 | planned |
+| 19 to 22 | Analyze: run and host findings, static binary analysis, supplied core dumps, optional AI assessments | planned |
 
 ## Contributing
 
